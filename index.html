@@ -4,6 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Control de Inventario - Repuestos Honda</title>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js"></script>
 <style>
   :root {
     --bg: #faf6f5;
@@ -159,11 +161,15 @@
   <!-- CONFIG PAGE -->
   <div class="page" id="page-config">
     <div class="config-box">
-      <div class="section-title">Conexión con Google Sheets</div>
-      <p style="font-size:13px; color:var(--text-muted); margin-top:0;">Pega aquí la URL de tu Apps Script Web App (la que copiaste al desplegarlo). Esto conecta el programa con tu Google Sheet en la nube.</p>
+      <div class="section-title">Conexión con Firebase</div>
+      <p style="font-size:13px; color:var(--text-muted); margin-top:0;">Pega aquí el bloque "firebaseConfig = {...}" completo que copiaste de la consola de Firebase (Configuración del proyecto → Tus apps).</p>
       <div class="field">
-        <label>URL del Web App</label>
-        <input id="webAppUrl" type="text" placeholder="https://script.google.com/macros/s/XXXXXXX/exec" style="width:100%;">
+        <textarea id="firebaseConfigInput" rows="6" style="width:100%; font-family:monospace; font-size:12px; border:1px solid var(--border-strong); border-radius:8px; padding:8px;" placeholder='const firebaseConfig = {
+  apiKey: "...",
+  authDomain: "...",
+  projectId: "...",
+  ...
+};'></textarea>
       </div>
       <button class="btn primary" id="btnSaveUrl">Guardar y conectar</button>
       <span id="connStatus" style="margin-left:10px; font-size:13px;"></span>
@@ -174,9 +180,9 @@
       <button class="btn small" id="btnSaveInversion" style="margin-left:8px;">Guardar</button>
     </div>
     <div class="field">
-      <label>Mantenimiento</label>
-      <div><button class="btn" id="btnRecalcularHistoricos">Recalcular totales históricos</button></div>
-      <p style="font-size:12px; color:var(--text-muted); margin-bottom:0;">Usa esto si después de archivar movimientos antiguos el Resumen muestra números que no cuadran.</p>
+      <label>Exportar</label>
+      <div><button class="btn" id="btnExportarTodo">Descargar todos los datos (CSV)</button></div>
+      <p style="font-size:12px; color:var(--text-muted); margin-bottom:0;">Descarga Inventario, Movimientos, Gastos y Retiros como archivos CSV (se abren en Excel) — útil como respaldo o para revisar tus datos fuera del programa.</p>
     </div>
   </div>
 
@@ -376,13 +382,43 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const CONFIG_KEY_URL = 'inv_honda_weburl';
+const CONFIG_KEY_FB = 'inv_honda_firebaseconfig';
 const DEFAULT_INVERSION = 2000;
 const CONFIG_KEY_INV = 'inv_honda_inversion';
-const DEFAULT_WEBAPP_URL = 'https://script.google.com/macros/s/AKfycbwIRnVPgmyIGao8xS8LQN4lwNgSYm6WP-AMMPa6lqoduA2q-rKweSivBTRFP2ztuYFI/exec';
-let WEBAPP_URL = localStorage.getItem(CONFIG_KEY_URL) || DEFAULT_WEBAPP_URL;
+// Pega aquí tu firebaseConfig una vez que lo tengas, para que conecte automático en cualquier dispositivo:
+const DEFAULT_FIREBASE_CONFIG = {
+  apiKey: "AIzaSyC9z3-ZmD0JBIQFw5bmq-mTNGOt0SYRGAY",
+  authDomain: "inventario-leo-servicios.firebaseapp.com",
+  databaseURL: "https://inventario-leo-servicios-default-rtdb.firebaseio.com",
+  projectId: "inventario-leo-servicios",
+  storageBucket: "inventario-leo-servicios.firebasestorage.app",
+  messagingSenderId: "535905312248",
+  appId: "1:535905312248:web:a313661091e3aa99594a0d"
+};
+let firebaseConfig = DEFAULT_FIREBASE_CONFIG;
+try {
+  const saved = localStorage.getItem(CONFIG_KEY_FB);
+  if (saved) firebaseConfig = JSON.parse(saved);
+} catch (e) {}
+let db = null;
+let firebaseReady = false;
+function initFirebase() {
+  if (!firebaseConfig) return false;
+  try {
+    if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+    db = firebase.firestore();
+    firebaseReady = true;
+    return true;
+  } catch (e) {
+    console.error(e);
+    return false;
+  }
+}
 
-let DB = { Inventario: [], Movimientos: [], Gastos: [], Retiro: [], TotalesHistoricos: [] };
+const COLLECTION_MAP = { Inventario: 'inventario', Movimientos: 'movimientos', Gastos: 'gastos', Retiro: 'retiros' };
+function docIdSafe(id) { return String(id).replace(/\//g, '__'); }
+
+let DB = { Inventario: [], Movimientos: [], Gastos: [], Retiro: [] };
 let editingProductoId = null;
 let appBusy = false;
 function checkBusy() {
@@ -421,56 +457,61 @@ function showToast(msg) {
   setTimeout(() => t.classList.remove('show'), 2200);
 }
 
-// ---------- API ----------
+// ---------- API (Firestore) ----------
 async function apiGet(sheet) {
-  const res = await fetch(WEBAPP_URL + '?sheet=' + encodeURIComponent(sheet) + '&action=read');
-  const json = await res.json();
-  return json.data || [];
+  const col = COLLECTION_MAP[sheet];
+  const snap = await db.collection(col).get();
+  return snap.docs.map(d => d.data());
 }
 async function apiPost(sheet, action, id, data) {
-  const res = await fetch(WEBAPP_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ sheet, action, id, data })
-  });
-  const json = await res.json();
-  if (!Array.isArray(json.data)) {
-    throw new Error(json.error || 'Respuesta inválida del servidor');
+  const col = COLLECTION_MAP[sheet];
+  if (action === 'add') {
+    await db.collection(col).doc(docIdSafe(data.ID)).set(data);
+    DB[sheet] = [...DB[sheet], data];
+  } else if (action === 'update') {
+    await db.collection(col).doc(docIdSafe(id)).update(data);
+    DB[sheet] = DB[sheet].map(r => r.ID === id ? Object.assign({}, r, data) : r);
+  } else if (action === 'delete') {
+    await db.collection(col).doc(docIdSafe(id)).delete();
+    DB[sheet] = DB[sheet].filter(r => r.ID !== id);
   }
-  DB[sheet] = json.data; // mantiene el estado local al día sin recargar todo
-  return json.data;
+  return DB[sheet];
 }
 async function apiBatch(ops) {
-  const res = await fetch(WEBAPP_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ action: 'batch', ops })
+  const batch = db.batch();
+  ops.forEach(op => {
+    const col = COLLECTION_MAP[op.sheet];
+    if (op.action === 'add') batch.set(db.collection(col).doc(docIdSafe(op.data.ID)), op.data);
+    else if (op.action === 'update') batch.update(db.collection(col).doc(docIdSafe(op.id)), op.data);
+    else if (op.action === 'delete') batch.delete(db.collection(col).doc(docIdSafe(op.id)));
   });
-  const json = await res.json();
-  if (!json.data || typeof json.data !== 'object') {
-    throw new Error(json.error || 'Respuesta inválida del servidor');
-  }
-  Object.keys(json.data).forEach(sheet => { DB[sheet] = json.data[sheet]; });
-  return json.data;
+  await batch.commit();
+  ops.forEach(op => {
+    if (op.action === 'add') DB[op.sheet] = [...DB[op.sheet], op.data];
+    else if (op.action === 'update') DB[op.sheet] = DB[op.sheet].map(r => r.ID === op.id ? Object.assign({}, r, op.data) : r);
+    else if (op.action === 'delete') DB[op.sheet] = DB[op.sheet].filter(r => r.ID !== op.id);
+  });
+  return DB;
 }
 
 async function loadAll() {
-  if (!WEBAPP_URL) {
+  if (!firebaseConfig || !initFirebase()) {
     document.getElementById('connStatus').textContent = 'No conectado. Ve a Configuración.';
     switchPage('config');
     return;
   }
   try {
     document.getElementById('connStatus').textContent = 'Conectando...';
-    const [inv, mov, gas, ret, hist] = await Promise.all([
-      apiGet('Inventario'), apiGet('Movimientos'), apiGet('Gastos'), apiGet('Retiro'), apiGet('TotalesHistoricos')
+    const [inv, mov, gas, ret] = await Promise.all([
+      apiGet('Inventario'), apiGet('Movimientos'), apiGet('Gastos'), apiGet('Retiro')
     ]);
-    DB.Inventario = inv; DB.Movimientos = mov; DB.Gastos = gas; DB.Retiro = ret; DB.TotalesHistoricos = hist;
+    DB.Inventario = inv; DB.Movimientos = mov; DB.Gastos = gas; DB.Retiro = ret;
     document.getElementById('connStatus').textContent = '✓ Conectado';
     renderAll();
   } catch (err) {
-    document.getElementById('connStatus').textContent = 'Error de conexión. Revisa la URL.';
-    showToast('No se pudo conectar con Google Sheets');
+    document.getElementById('connStatus').textContent = 'Error de conexión. Revisa la configuración.';
+    showToast('No se pudo conectar con Firebase');
+    console.error(err);
   }
 }
 
@@ -511,15 +552,11 @@ document.getElementById('resumenMesSelector').addEventListener('change', renderG
 
 function renderResumen() {
   renderGananciaMensual();
-  const hist = (DB.TotalesHistoricos && DB.TotalesHistoricos[0]) || {};
-  const histCompras = toNum(hist.ComprasAcumuladas);
-  const histVentas = toNum(hist.VentasAcumuladas);
-  const histGanancia = toNum(hist.GananciaAcumulada);
-  const compras = histCompras + DB.Movimientos.filter(m => m.Tipo === 'Entrada').reduce((s,m) => s + toNum(m.TotalCompra), 0);
-  const ventas = histVentas + DB.Movimientos.filter(m => m.Tipo === 'Salida').reduce((s,m) => s + toNum(m.TotalVenta), 0);
+  const compras = DB.Movimientos.filter(m => m.Tipo === 'Entrada').reduce((s,m) => s + toNum(m.TotalCompra), 0);
+  const ventas = DB.Movimientos.filter(m => m.Tipo === 'Salida').reduce((s,m) => s + toNum(m.TotalVenta), 0);
   const gastos = DB.Gastos.reduce((s,g) => s + toNum(g.Monto), 0);
   const retiros = DB.Retiro.reduce((s,r) => s + toNum(r.Monto), 0);
-  const ganBruta = histGanancia + DB.Movimientos.reduce((s,m) => s + toNum(m.Ganancia), 0);
+  const ganBruta = DB.Movimientos.reduce((s,m) => s + toNum(m.Ganancia), 0);
   const ganNeta = ganBruta - gastos;
   const inversion = toNum(localStorage.getItem(CONFIG_KEY_INV) || DEFAULT_INVERSION);
   const rentabilidad = inversion ? (ganNeta / inversion * 100) : 0;
@@ -1182,12 +1219,22 @@ function switchPage(page) {
 }
 
 // ---------- CONFIG ----------
-document.getElementById('webAppUrl').value = WEBAPP_URL;
+document.getElementById('firebaseConfigInput').value = firebaseConfig ? JSON.stringify(firebaseConfig, null, 2) : '';
 document.getElementById('inversionInput').value = localStorage.getItem(CONFIG_KEY_INV) || DEFAULT_INVERSION;
 document.getElementById('btnSaveUrl').addEventListener('click', () => {
-  WEBAPP_URL = document.getElementById('webAppUrl').value.trim();
-  localStorage.setItem(CONFIG_KEY_URL, WEBAPP_URL);
-  loadAll();
+  const raw = document.getElementById('firebaseConfigInput').value.trim();
+  try {
+    // Acepta tanto "const firebaseConfig = {...};" como solo el objeto "{...}"
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (!match) throw new Error('No se encontró un objeto de configuración válido');
+    const parsed = Function('"use strict"; return (' + match[0] + ')')();
+    firebaseConfig = parsed;
+    localStorage.setItem(CONFIG_KEY_FB, JSON.stringify(parsed));
+    loadAll();
+  } catch (e) {
+    showToast('No se pudo leer la configuración. Revisa que pegaste el bloque completo.');
+    console.error(e);
+  }
 });
 document.getElementById('btnSaveInversion').addEventListener('click', () => {
   localStorage.setItem(CONFIG_KEY_INV, document.getElementById('inversionInput').value);
@@ -1195,34 +1242,29 @@ document.getElementById('btnSaveInversion').addEventListener('click', () => {
   showToast('Inversión guardada');
 });
 
-document.getElementById('btnRecalcularHistoricos').addEventListener('click', async () => {
-  if (checkBusy()) return;
-  if (!WEBAPP_URL) { showToast('Primero conecta el programa a tu Sheet'); return; }
-  appBusy = true;
-  const btn = document.getElementById('btnRecalcularHistoricos');
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = 'Recalculando...';
-  try {
-    const historico = await apiGet('Movimientos_Historico');
-    const sumCompras = historico.filter(m => m.Tipo === 'Entrada').reduce((s,m) => s + toNum(m.TotalCompra), 0);
-    const sumVentas = historico.filter(m => m.Tipo === 'Salida').reduce((s,m) => s + toNum(m.TotalVenta), 0);
-    const sumGanancia = historico.reduce((s,m) => s + toNum(m.Ganancia), 0);
-    await apiPost('TotalesHistoricos', 'update', 1, {
-      ComprasAcumuladas: Math.round(sumCompras*100)/100,
-      VentasAcumuladas: Math.round(sumVentas*100)/100,
-      GananciaAcumulada: Math.round(sumGanancia*100)/100
-    });
-    renderAll();
-    showToast('Totales históricos recalculados correctamente');
-  } catch (err) {
-    showToast('Error al recalcular. Intenta de nuevo.');
-    console.error(err);
-  } finally {
-    appBusy = false;
-    btn.disabled = false;
-    btn.textContent = orig;
-  }
+// ---------- EXPORTAR ----------
+function descargarCSV(filename, rows) {
+  if (!rows || rows.length === 0) return;
+  const headers = Object.keys(rows[0]).filter(k => k !== 'ID' ? true : true);
+  const escapeCell = (v) => {
+    const s = v === null || v === undefined ? '' : String(v);
+    return /[",\n;]/.test(s) ? '"' + s.replace(/"/g,'""') + '"' : s;
+  };
+  let csv = headers.join(';') + '\n';
+  rows.forEach(r => { csv += headers.map(h => escapeCell(r[h])).join(';') + '\n'; });
+  const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
+document.getElementById('btnExportarTodo').addEventListener('click', () => {
+  if (DB.Inventario.length === 0 && DB.Movimientos.length === 0) { showToast('No hay datos cargados todavía'); return; }
+  descargarCSV('inventario.csv', DB.Inventario);
+  setTimeout(() => descargarCSV('movimientos.csv', DB.Movimientos), 300);
+  setTimeout(() => descargarCSV('gastos.csv', DB.Gastos), 600);
+  setTimeout(() => descargarCSV('retiros.csv', DB.Retiro), 900);
+  showToast('Descargando los 4 archivos...');
 });
 
 // init
