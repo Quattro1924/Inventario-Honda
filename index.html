@@ -148,6 +148,8 @@
   .cart-summary { display: flex; gap: 24px; justify-content: flex-end; flex-wrap: wrap; margin-top: 12px; font-size: 14px; }
   .cart-summary b { font-size: 16px; }
   .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .cart-table input[type=text], .cart-table select { height: 32px; padding: 0 6px; }
+  .cart-table input:disabled { background: #f4efee; color: #6b6560; }
 </style>
 </head>
 <body>
@@ -236,6 +238,7 @@
   <div class="page" id="page-movimientos">
     <div class="toolbar">
       <button class="btn primary" id="btnNewEntrada">+ Registrar entrada</button>
+      <button class="btn" id="btnNewPedido" style="border-color:var(--red-dark); color:var(--red-dark);">+ Registrar pedido (varios)</button>
       <button class="btn" id="btnNewSalida" style="border-color:var(--red); color:var(--red);">+ Registrar salida</button>
     </div>
     <div class="tabs2">
@@ -383,6 +386,40 @@
     <div class="modal-actions">
       <button class="btn" id="btnCancelEditMov">Cancelar</button>
       <button class="btn primary" id="btnSaveEditMov">Guardar cambio</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Pedido de compra (varias entradas) -->
+<datalist id="dlCodigos"></datalist>
+<div class="modal-overlay" id="modalPedido">
+  <div class="modal wide" style="max-width:1250px;">
+    <h2>Registrar pedido de compra (varias entradas)</h2>
+    <div class="field-row" style="grid-template-columns: 1fr 1fr 1fr;">
+      <div class="field"><label>Fecha</label><input id="pdFecha" type="date"></div>
+      <div class="field"><label>N° Pedido (Honda)</label><input id="pdNroPedido" type="text"></div>
+      <div class="field"><label>T/C del pedido (Honda)</label><input id="pdTc" type="number" step="0.001" min="0"></div>
+    </div>
+    <div class="table-scroll cart-table">
+      <table>
+        <thead><tr>
+          <th>#</th><th>Código</th><th>Lote</th><th>Repuesto</th><th>Modelo</th>
+          <th>P. SAP $</th><th>P. venta</th><th>Cant.</th><th>P. compra</th><th>Total</th><th></th>
+        </tr></thead>
+        <tbody id="pdBody"></tbody>
+      </table>
+    </div>
+    <div style="margin-top:10px;"><button class="btn" id="btnPdAddRow">+ Agregar repuesto</button></div>
+    <div class="cart-summary">
+      <span>Unidades: <b id="pdUnits">0</b></span>
+      <span>Total compra: <b id="pdTotal">S/ 0.00</b></span>
+    </div>
+    <div class="modal-actions" style="justify-content: space-between;">
+      <button class="btn" id="btnPdClear">Limpiar pedido</button>
+      <div style="display:flex; gap:8px;">
+        <button class="btn" id="btnPdClose">Cerrar</button>
+        <button class="btn primary" id="btnPdConfirm">Registrar pedido</button>
+      </div>
     </div>
   </div>
 </div>
@@ -1591,6 +1628,368 @@ async function confirmCart() {
 }
 document.getElementById('btnCartConfirm').addEventListener('click', confirmCart);
 updateCartBadge();
+
+// ---------- PEDIDO DE COMPRA (VARIAS ENTRADAS) ----------
+const PEDIDO_KEY = 'inv_honda_pedido_draft';
+let pedidoAttempt = null; // { signature, movIds } del último intento de registro
+
+function fillCodigosDatalist() {
+  const seen = {};
+  const opts = [];
+  DB.Inventario.forEach(p => {
+    const k = p.Codigo;
+    if (!k || seen[k]) return;
+    seen[k] = true;
+    opts.push(`<option value="${esc(k)}">${esc(p.Repuesto || '')} ${esc(p.Modelo || '')}</option>`);
+  });
+  document.getElementById('dlCodigos').innerHTML = opts.join('');
+}
+
+function pedidoRows() { return [...document.querySelectorAll('#pdBody tr')]; }
+function renumberPedido() { pedidoRows().forEach((tr, i) => { tr.querySelector('.pd-n').textContent = i + 1; }); }
+function recalcPedidoTotals() {
+  const tc = toNum(document.getElementById('pdTc').value);
+  let units = 0, total = 0;
+  pedidoRows().forEach(tr => {
+    tr._recalc();
+    const d = tr._get();
+    const psap = toNum(d.psap), qty = toNum(d.qty);
+    units += qty;
+    total += Math.round(psap * tc * 100) / 100 * qty;
+  });
+  document.getElementById('pdUnits').textContent = units;
+  document.getElementById('pdTotal').textContent = money(Math.round(total * 100) / 100);
+}
+function savePedidoDraft() {
+  try {
+    localStorage.setItem(PEDIDO_KEY, JSON.stringify({
+      fecha: document.getElementById('pdFecha').value,
+      nro: document.getElementById('pdNroPedido').value,
+      tc: document.getElementById('pdTc').value,
+      rows: pedidoRows().map(tr => tr._get())
+    }));
+  } catch (e) {}
+}
+
+function createPedidoRow() {
+  const tr = document.createElement('tr');
+  tr.innerHTML = `
+    <td class="pd-n"></td>
+    <td><input class="pd-codigo" type="text" list="dlCodigos" style="width:150px;" placeholder="Código"></td>
+    <td>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <select class="pd-lote-sel" style="width:120px;"></select>
+        <input class="pd-lote-new" type="text" placeholder="Nombre del lote" style="width:120px; display:none;">
+        <label style="display:flex; align-items:center; gap:4px; font-size:12px; color:var(--text-muted); white-space:nowrap;"><input type="checkbox" class="pd-nuevo-chk" style="width:15px; height:15px; margin:0;"> Nuevo</label>
+      </div>
+      <div class="pd-note cart-warn"></div>
+    </td>
+    <td><input class="pd-repuesto" type="text" style="width:190px;"></td>
+    <td><input class="pd-modelo" type="text" style="width:110px;"></td>
+    <td><input class="pd-psap" type="number" step="0.01" min="0" style="width:85px;"></td>
+    <td><input class="pd-pv" type="number" step="0.01" min="0" style="width:85px;"></td>
+    <td><input class="pd-qty" type="number" step="1" min="1" style="width:70px;"></td>
+    <td class="pd-pc">—</td>
+    <td class="pd-total">—</td>
+    <td><button class="btn small pd-del" type="button">✕</button></td>`;
+  const q = (sel) => tr.querySelector(sel);
+  const el = {
+    codigo: q('.pd-codigo'), sel: q('.pd-lote-sel'), nuevo: q('.pd-lote-new'), chk: q('.pd-nuevo-chk'),
+    rep: q('.pd-repuesto'), mod: q('.pd-modelo'), psap: q('.pd-psap'), pv: q('.pd-pv'), qty: q('.pd-qty'),
+    note: q('.pd-note'), pc: q('.pd-pc'), tot: q('.pd-total')
+  };
+  tr._auto = false;      // repuesto/modelo rellenados automáticamente desde un código existente
+  tr._forcedNew = false; // "Nuevo lote" activado a la fuerza porque el código no existe
+
+  const lotesRow = () => lotesDeCodigo(el.codigo.value.trim());
+  function showNuevo(on) {
+    el.sel.style.display = on ? 'none' : '';
+    el.nuevo.style.display = on ? '' : 'none';
+  }
+  function noteFor(lote) {
+    const st = lote ? toNum(lote.Stock) : 0;
+    el.note.textContent = st > 0 ? 'Aún tiene ' + st + ' u.: su fecha FIFO se actualizará' : '';
+  }
+  function fillLotes(lotes, keepSel) {
+    const prev = keepSel || el.sel.value;
+    el.sel.innerHTML = lotes.map(l => `<option value="${esc(l.Lote)}">${esc(l.Lote)}</option>`).join('');
+    if (prev && lotes.some(l => l.Lote === prev)) el.sel.value = prev;
+  }
+  function applyLote() {
+    const lote = lotesRow().find(l => l.Lote === el.sel.value);
+    if (lote) {
+      el.psap.value = toNum(lote.PrecioSAP_USD) || '';
+      el.pv.value = toNum(lote.PrecioVenta) || '';
+      noteFor(lote);
+    }
+    recalcPedidoTotals();
+  }
+  function onCodigo() {
+    const lotes = lotesRow();
+    if (lotes.length) {
+      fillLotes(lotes);
+      el.rep.value = lotes[0].Repuesto || '';
+      el.mod.value = lotes[0].Modelo || '';
+      el.rep.disabled = true; el.mod.disabled = true;
+      tr._auto = true;
+      el.chk.disabled = false;
+      if (tr._forcedNew) { el.chk.checked = false; tr._forcedNew = false; }
+      if (!el.chk.checked) { showNuevo(false); applyLote(); }
+      else { showNuevo(true); el.note.textContent = ''; }
+    } else {
+      el.sel.innerHTML = '';
+      el.chk.checked = true; el.chk.disabled = true; tr._forcedNew = true;
+      showNuevo(true);
+      el.rep.disabled = false; el.mod.disabled = false;
+      if (tr._auto) { el.rep.value = ''; el.mod.value = ''; el.psap.value = ''; el.pv.value = ''; tr._auto = false; }
+      el.note.textContent = '';
+    }
+    recalcPedidoTotals();
+  }
+
+  tr._recalc = function () {
+    const tc = toNum(document.getElementById('pdTc').value);
+    const psap = toNum(el.psap.value), qty = toNum(el.qty.value);
+    const pc = Math.round(psap * tc * 100) / 100;
+    el.pc.textContent = (psap && tc) ? money(pc) : '—';
+    el.tot.textContent = (psap && tc && qty) ? money(Math.round(pc * qty * 100) / 100) : '—';
+  };
+  tr._get = function () {
+    return {
+      codigo: el.codigo.value, nuevoLote: el.chk.checked, loteSel: el.sel.value, loteNuevo: el.nuevo.value,
+      repuesto: el.rep.value, modelo: el.mod.value, psap: el.psap.value, pv: el.pv.value, qty: el.qty.value
+    };
+  };
+  tr._set = function (d) {
+    el.codigo.value = d.codigo || '';
+    const lotes = lotesRow();
+    if (lotes.length) {
+      fillLotes(lotes, d.loteSel);
+      el.rep.value = lotes[0].Repuesto || ''; el.mod.value = lotes[0].Modelo || '';
+      el.rep.disabled = true; el.mod.disabled = true;
+      tr._auto = true; tr._forcedNew = false;
+      el.chk.disabled = false; el.chk.checked = !!d.nuevoLote;
+      showNuevo(!!d.nuevoLote);
+      if (!d.nuevoLote) noteFor(lotes.find(l => l.Lote === el.sel.value));
+    } else {
+      el.sel.innerHTML = '';
+      el.chk.checked = true; el.chk.disabled = true; tr._forcedNew = true; tr._auto = false;
+      showNuevo(true);
+      el.rep.disabled = false; el.mod.disabled = false;
+      el.rep.value = d.repuesto || ''; el.mod.value = d.modelo || '';
+    }
+    el.nuevo.value = d.loteNuevo || '';
+    el.psap.value = d.psap === undefined ? '' : d.psap;
+    el.pv.value = d.pv === undefined ? '' : d.pv;
+    el.qty.value = d.qty === undefined ? '' : d.qty;
+  };
+
+  el.codigo.addEventListener('input', () => { onCodigo(); savePedidoDraft(); });
+  el.sel.addEventListener('change', () => { applyLote(); savePedidoDraft(); });
+  el.chk.addEventListener('change', () => {
+    showNuevo(el.chk.checked);
+    if (el.chk.checked) { el.psap.value = ''; el.pv.value = ''; el.nuevo.value = ''; el.note.textContent = ''; recalcPedidoTotals(); }
+    else applyLote();
+    savePedidoDraft();
+  });
+  [el.nuevo, el.rep, el.mod].forEach(i => i.addEventListener('input', savePedidoDraft));
+  [el.psap, el.pv, el.qty].forEach(i => i.addEventListener('input', () => { recalcPedidoTotals(); savePedidoDraft(); }));
+  el.qty.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const rows = pedidoRows();
+      if (rows[rows.length - 1] === tr) { const nr = addPedidoRow(); nr.querySelector('.pd-codigo').focus(); savePedidoDraft(); }
+    }
+  });
+  q('.pd-del').addEventListener('click', () => {
+    if (checkBusy()) return;
+    tr.remove();
+    if (pedidoRows().length === 0) addPedidoRow();
+    renumberPedido(); recalcPedidoTotals(); savePedidoDraft();
+  });
+  return tr;
+}
+function addPedidoRow(data) {
+  const tr = createPedidoRow();
+  document.getElementById('pdBody').appendChild(tr);
+  if (data) tr._set(data);
+  renumberPedido();
+  tr._recalc();
+  return tr;
+}
+function loadPedidoDraft() {
+  document.getElementById('pdBody').innerHTML = '';
+  let d = null;
+  try { const raw = localStorage.getItem(PEDIDO_KEY); if (raw) d = JSON.parse(raw); } catch (e) { d = null; }
+  document.getElementById('pdFecha').value = (d && d.fecha) || todayStr();
+  document.getElementById('pdNroPedido').value = (d && d.nro) || '';
+  document.getElementById('pdTc').value = (d && d.tc) || '';
+  if (d && Array.isArray(d.rows) && d.rows.length) d.rows.forEach(r => addPedidoRow(r));
+  else addPedidoRow();
+  recalcPedidoTotals();
+}
+function clearPedidoDraft() {
+  try { localStorage.removeItem(PEDIDO_KEY); } catch (e) {}
+  pedidoAttempt = null;
+  loadPedidoDraft();
+}
+
+// Arma las operaciones (sin escribir nada): una entrada individual por fila + su lote en Inventario
+function buildPedidoOps(rows, ctx) {
+  const ops = [];
+  let total = 0, n = 0;
+  rows.forEach(r => {
+    const id = r.codigo + '|' + r.lote;
+    const existing = ctx.inventario.find(p => p.ID === id);
+    const sibling = ctx.inventario.find(p => (p.Codigo || '').toLowerCase() === r.codigo.toLowerCase());
+    const sibPvp = ctx.inventario.find(p => (p.Codigo || '').toLowerCase() === r.codigo.toLowerCase() && toNum(p.PVP) > 0);
+    const psapUsd = toNum(r.psap);
+    const precioCompra = Math.round(psapUsd * ctx.tc * 100) / 100;
+    const qty = Math.floor(toNum(r.qty));
+    const base = existing || sibling;
+    const repuesto = base ? (base.Repuesto || r.repuesto) : r.repuesto;
+    const modelo = base ? (base.Modelo || r.modelo) : r.modelo;
+    if (existing) {
+      const data = { Stock: toNum(existing.Stock) + qty, PrecioSAP_USD: psapUsd, TC: ctx.tc, PrecioSAP_S: precioCompra, FechaLote: ctx.fecha };
+      if (r.pv !== '' && r.pv !== null && r.pv !== undefined) data.PrecioVenta = toNum(r.pv);
+      ops.push({ sheet: 'Inventario', action: 'update', id: id, data: data });
+    } else {
+      ops.push({ sheet: 'Inventario', action: 'add', data: {
+        ID: id, Codigo: r.codigo, Lote: r.lote, FechaLote: ctx.fecha, Repuesto: repuesto, Modelo: modelo,
+        PrecioSAP_USD: psapUsd, TC: ctx.tc, PrecioSAP_S: precioCompra,
+        PrecioVenta: toNum(r.pv), PVP: sibPvp ? toNum(sibPvp.PVP) : 0, Stock: qty
+      }});
+    }
+    const totalCompra = Math.round(precioCompra * qty * 100) / 100;
+    total += totalCompra;
+    ops.push({ sheet: 'Movimientos', action: 'add', data: {
+      ID: ctx.ids[n++], Fecha: ctx.fecha, Tipo: 'Entrada', Lote: r.lote, Codigo: r.codigo,
+      Modelo: modelo, Repuesto: repuesto,
+      PrecioSAP: psapUsd, TC: ctx.tc, PrecioCompra: precioCompra, PrecioVenta: '',
+      Cantidad: qty, TotalCompra: totalCompra, TotalVenta: '', Ganancia: 0,
+      NroPedido: ctx.nro, PrecioEspecial: 'FALSE'
+    }});
+  });
+  return { ops: ops, total: Math.round(total * 100) / 100 };
+}
+
+document.getElementById('btnNewPedido').addEventListener('click', () => {
+  if (checkBusy()) return;
+  fillCodigosDatalist();
+  loadPedidoDraft();
+  document.getElementById('modalPedido').classList.add('open');
+});
+document.getElementById('btnPdClose').addEventListener('click', () => { savePedidoDraft(); document.getElementById('modalPedido').classList.remove('open'); });
+document.getElementById('btnPdAddRow').addEventListener('click', () => {
+  const tr = addPedidoRow();
+  tr.querySelector('.pd-codigo').focus();
+  savePedidoDraft();
+});
+document.getElementById('btnPdClear').addEventListener('click', () => {
+  if (checkBusy()) return;
+  if (!confirm('¿Borrar todo el pedido que estás armando?')) return;
+  clearPedidoDraft();
+});
+['pdFecha', 'pdNroPedido'].forEach(id => document.getElementById(id).addEventListener('input', savePedidoDraft));
+document.getElementById('pdTc').addEventListener('input', () => { recalcPedidoTotals(); savePedidoDraft(); });
+
+async function confirmPedido() {
+  if (checkBusy()) return;
+  if (!db) { showToast('Sin conexión con Firebase'); return; }
+
+  // 1) Leer y validar lo escrito (se ignoran las filas totalmente vacías)
+  const fecha = document.getElementById('pdFecha').value || todayStr();
+  const nro = document.getElementById('pdNroPedido').value.trim();
+  const tc = toNum(document.getElementById('pdTc').value);
+  const items = pedidoRows().map((tr, i) => ({ d: tr._get(), n: i + 1 }))
+    .filter(x => x.d.codigo.trim() || String(x.d.qty).trim() || String(x.d.psap).trim());
+  const errores = [];
+  if (!(tc > 0)) errores.push('Ingresa el T/C del pedido.');
+  if (items.length === 0) errores.push('Agrega al menos un repuesto al pedido.');
+  const rows = [];
+  const vistos = {};
+  items.forEach(({ d, n }) => {
+    const codigoTxt = d.codigo.trim();
+    const existentes = lotesDeCodigo(codigoTxt);
+    const codigo = existentes.length ? existentes[0].Codigo : codigoTxt;
+    const lote = (d.nuevoLote ? d.loteNuevo : d.loteSel).trim();
+    const qty = Number(d.qty);
+    if (!codigoTxt) { errores.push('Fila ' + n + ': falta el código.'); return; }
+    if (!lote) errores.push('Fila ' + n + ': falta el lote.');
+    if (!existentes.length && !d.repuesto.trim()) errores.push('Fila ' + n + ': código nuevo, escribe el nombre del repuesto.');
+    if (!(toNum(d.psap) > 0)) errores.push('Fila ' + n + ': falta el precio SAP $.');
+    if (!Number.isInteger(qty) || qty < 1) errores.push('Fila ' + n + ': la cantidad debe ser un número entero de 1 o más.');
+    if (String(d.pv).trim() !== '' && !(toNum(d.pv) >= 0)) errores.push('Fila ' + n + ': precio de venta inválido.');
+    const key = codigo.toLowerCase() + '|' + lote;
+    if (lote && vistos[key]) errores.push('Filas ' + vistos[key] + ' y ' + n + ': repiten el mismo código y lote. Combínalas en una sola.');
+    else if (lote) vistos[key] = n;
+    rows.push({ codigo, lote, repuesto: d.repuesto.trim(), modelo: d.modelo.trim(), psap: d.psap, pv: String(d.pv).trim(), qty: d.qty, n });
+  });
+  if (rows.length > 200) errores.push('Son demasiadas filas para un solo registro (máximo 200).');
+  if (errores.length) { alert('Revisa el pedido antes de registrar:\n\n- ' + errores.slice(0, 8).join('\n- ')); return; }
+
+  // 2) Resumen previo (con aviso de lotes que aún tienen stock)
+  const conStock = rows.filter(r => { const ex = DB.Inventario.find(p => p.ID === r.codigo + '|' + r.lote); return ex && toNum(ex.Stock) > 0; });
+  const totalLocal = rows.reduce((sum, r) => sum + Math.round(toNum(r.psap) * tc * 100) / 100 * Math.floor(toNum(r.qty)), 0);
+  let msg = 'Vas a registrar ' + rows.length + ' entrada(s)' + (nro ? ' del pedido ' + nro : '') + ' con T/C ' + tc + '.\nTotal compra: ' + money(Math.round(totalLocal * 100) / 100) + '.';
+  if (conStock.length) msg += '\n\nAviso: ' + conStock.length + ' fila(s) reabastecen un lote que aún tiene stock (' + conStock.map(r => r.codigo + ' ' + r.lote).join(', ') + '). Su fecha FIFO se actualizará.';
+  msg += '\n\n¿Continuar?';
+  if (!confirm(msg)) return;
+
+  const btn = document.getElementById('btnPdConfirm');
+  const orig = btn.textContent;
+  appBusy = true;
+  btn.disabled = true;
+  btn.textContent = 'Registrando...';
+  try {
+    // 3) Si un intento idéntico anterior ya se guardó (error de respuesta pero sí registró), no duplicar
+    const signature = JSON.stringify({ f: fecha, n: nro, tc: tc, r: rows.map(r => [r.codigo.toLowerCase(), r.lote, toNum(r.psap), Number(r.qty), r.pv]) });
+    if (pedidoAttempt && pedidoAttempt.signature === signature && pedidoAttempt.movIds.length) {
+      const snap = await db.collection('movimientos').doc(docIdSafe(pedidoAttempt.movIds[0])).get();
+      if (snap.exists) {
+        await loadAll();
+        clearPedidoDraft();
+        document.getElementById('modalPedido').classList.remove('open');
+        showToast('El pedido ya estaba registrado. Formulario limpiado.');
+        return;
+      }
+    }
+
+    // 4) Releer el stock real de la base para los códigos del pedido
+    const codigos = [...new Set(rows.map(r => r.codigo))];
+    const snaps = await Promise.all(codigos.map(c => db.collection('inventario').where('Codigo', '==', c).get()));
+    const fresh = [];
+    snaps.forEach(sn => sn.docs.forEach(d => fresh.push(d.data())));
+    const freshById = {};
+    fresh.forEach(r => { freshById[r.ID] = r; });
+    const lowerSet = new Set(codigos.map(c => c.toLowerCase()));
+    DB.Inventario = DB.Inventario
+      .filter(p => !lowerSet.has((p.Codigo || '').toLowerCase()) || freshById[p.ID])
+      .map(p => freshById[p.ID] || p);
+    fresh.forEach(r => { if (!DB.Inventario.some(p => p.ID === r.ID)) DB.Inventario.push(r); });
+
+    // 5) Armar todas las operaciones y guardarlas en un solo paquete (todo o nada)
+    const ids = (pedidoAttempt && pedidoAttempt.signature === signature && pedidoAttempt.movIds.length === rows.length)
+      ? pedidoAttempt.movIds : makeSeqIds('M', rows.length);
+    pedidoAttempt = { signature, movIds: ids };
+    const built = buildPedidoOps(rows, { tc: tc, fecha: fecha, nro: nro, inventario: DB.Inventario, ids: ids });
+    await apiBatch(built.ops);
+
+    // 6) Recién ahora se limpia el formulario
+    const cantidad = rows.length;
+    clearPedidoDraft();
+    renderAll();
+    document.getElementById('modalPedido').classList.remove('open');
+    showToast('Pedido registrado: ' + cantidad + ' entrada(s) por ' + money(built.total));
+  } catch (err) {
+    console.error(err);
+    showToast('No se pudo registrar. El pedido se mantiene; revisa y vuelve a intentar.');
+  } finally {
+    appBusy = false;
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+document.getElementById('btnPdConfirm').addEventListener('click', confirmPedido);
 
 // ---------- EXPORTAR ----------
 function descargarCSV(filename, rows) {
