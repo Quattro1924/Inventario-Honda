@@ -141,6 +141,13 @@
   .config-box.warn { border-color: var(--amber); background: var(--amber-light); }
   .section-title { font-size: 15px; font-weight: 600; margin: 0 0 12px; color: var(--red-dark); }
   .row-actions { display: flex; gap: 6px; }
+  .nav button.cart-btn { background: white; color: var(--red-dark); font-weight: 600; }
+  .modal.wide { max-width: 1000px; }
+  .cart-table input[type=number] { height: 32px; padding: 0 6px; }
+  .cart-warn { color: var(--red); font-size: 12px; }
+  .cart-summary { display: flex; gap: 24px; justify-content: flex-end; flex-wrap: wrap; margin-top: 12px; font-size: 14px; }
+  .cart-summary b { font-size: 16px; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
 </style>
 </head>
 <body>
@@ -153,6 +160,7 @@
     <button data-page="movimientos">Movimientos</button>
     <button data-page="gastosretiros">Gastos y Retiros</button>
     <button data-page="config">Configuración</button>
+    <button class="cart-btn" id="btnCart" type="button">🛒 Carrito (<span id="cartCount">0</span>)</button>
   </div>
 </div>
 
@@ -375,6 +383,51 @@
     <div class="modal-actions">
       <button class="btn" id="btnCancelEditMov">Cancelar</button>
       <button class="btn primary" id="btnSaveEditMov">Guardar cambio</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Carrito de salidas -->
+<div class="modal-overlay" id="modalCart">
+  <div class="modal wide">
+    <h2>Carrito de salidas</h2>
+    <div class="toolbar">
+      <input id="cartCodigoInput" type="text" placeholder="Agregar por código del repuesto..." style="flex:1; min-width:200px;">
+      <button class="btn" id="btnCartAddCodigo">+ Agregar</button>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <label style="margin:0; font-size:13px; color:var(--text-muted);">Fecha</label>
+        <input id="cartFecha" type="date">
+      </div>
+    </div>
+    <div class="table-scroll cart-table" id="cartTableContainer"></div>
+    <div class="cart-summary">
+      <span>Total venta: <b id="cartTotalVenta">S/ 0.00</b></span>
+      <span>Ganancia estimada: <b id="cartTotalGanancia">S/ 0.00</b></span>
+    </div>
+    <div class="modal-actions" style="justify-content: space-between;">
+      <button class="btn" id="btnCartClear">Vaciar carrito</button>
+      <div style="display:flex; gap:8px;">
+        <button class="btn" id="btnCartClose">Cerrar</button>
+        <button class="btn primary" id="btnCartConfirm">Registrar todas las salidas</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Agregar al carrito -->
+<div class="modal-overlay" id="modalAddCart">
+  <div class="modal">
+    <h2>Agregar al carrito</h2>
+    <div class="field"><label>Repuesto</label><input id="acRepuesto" type="text" disabled></div>
+    <div class="field-row">
+      <div class="field"><label>Código</label><input id="acCodigo" type="text" disabled></div>
+      <div class="field"><label>Modelo</label><input id="acModelo" type="text" disabled></div>
+    </div>
+    <div class="field"><label>Stock disponible (todos los lotes)</label><input id="acStock" type="text" disabled></div>
+    <div class="field"><label>Cantidad</label><input id="acCantidad" type="number" min="1" step="1" value="1"></div>
+    <div class="modal-actions">
+      <button class="btn" id="btnAddCartCancel">Cancelar</button>
+      <button class="btn primary" id="btnAddCartOk">Agregar</button>
     </div>
   </div>
 </div>
@@ -604,6 +657,8 @@ function renderInventario() {
   const totalPages = Math.max(1, Math.ceil(list.length / INV_PAGE_SIZE));
   if (invPage > totalPages) invPage = totalPages;
   const pageList = list.slice((invPage-1)*INV_PAGE_SIZE, invPage*INV_PAGE_SIZE);
+  const stockPorCodigo = {};
+  DB.Inventario.forEach(x => { const k = (x.Codigo||'').toLowerCase(); stockPorCodigo[k] = (stockPorCodigo[k]||0) + toNum(x.Stock); });
   const rows = pageList.map(p => {
     const status = stockStatus(p);
     const badge = status === 'ok' ? '<span class="badge ok">En stock</span>' : status === 'low' ? '<span class="badge low">Stock bajo</span>' : '<span class="badge out">Agotado</span>';
@@ -613,6 +668,7 @@ function renderInventario() {
       <td>${money(p.PrecioSAP_S)}</td><td>${money(p.PrecioVenta)}</td><td>${money(p.PVP)}</td>
       <td>${toNum(p.Stock)}</td><td>${money(toNum(p.Stock)*toNum(p.PrecioSAP_S))}</td><td>${badge}</td>
       <td><div class="row-actions">
+        <button class="btn small" title="Agregar al carrito de salidas" onclick="openAddCart('${p.ID}')" ${(stockPorCodigo[(p.Codigo||'').toLowerCase()]||0) <= 0 ? 'disabled' : ''}>🛒</button>
         <button class="btn small" onclick="openEditProducto('${p.ID}')">Editar</button>
         <button class="btn small" onclick="deleteProducto('${p.ID}')">Eliminar</button>
       </div></td>
@@ -1210,7 +1266,7 @@ async function deleteGR(sheet, id) {
 }
 
 // ---------- NAV ----------
-document.querySelectorAll('.nav button').forEach(btn => {
+document.querySelectorAll('.nav button[data-page]').forEach(btn => {
   btn.addEventListener('click', () => switchPage(btn.dataset.page));
 });
 function switchPage(page) {
@@ -1241,6 +1297,300 @@ document.getElementById('btnSaveInversion').addEventListener('click', () => {
   renderResumen();
   showToast('Inversión guardada');
 });
+
+// ---------- CARRITO DE SALIDAS ----------
+const CART_KEY = 'inv_honda_cart';
+let cart = [];
+try { const sv = localStorage.getItem(CART_KEY); if (sv) cart = JSON.parse(sv) || []; } catch (e) { cart = []; }
+if (!Array.isArray(cart)) cart = [];
+let cartAttempt = null; // { signature, movIds } del último intento de registro
+let addCartCodigo = null;
+
+function saveCart() {
+  try { localStorage.setItem(CART_KEY, JSON.stringify(cart)); } catch (e) {}
+  updateCartBadge();
+}
+function updateCartBadge() {
+  document.getElementById('cartCount').textContent = cart.length;
+}
+function makeSeqIds(prefix, count) {
+  const base = Date.now().toString(36);
+  const rnd = Math.random().toString(36).slice(2, 5);
+  return Array.from({ length: count }, (_, i) => prefix + base + String(i).padStart(3, '0') + rnd);
+}
+
+// Simula el FIFO en cadena para todas las líneas del carrito (sin escribir nada)
+function planCart(lines, inventario) {
+  const stock = {};
+  inventario.forEach(p => { stock[p.ID] = toNum(p.Stock); });
+  const touched = {};
+  const result = { lines: [], stockFinal: {}, totalVenta: 0, totalGanancia: 0 };
+  lines.forEach(line => {
+    const lotes = inventario
+      .filter(p => (p.Codigo || '').toLowerCase() === (line.codigo || '').toLowerCase())
+      .sort((a, b) => dateOnly(a.FechaLote).localeCompare(dateOnly(b.FechaLote)));
+    const info = lotes.find(p => stock[p.ID] > 0) || lotes[0] || {};
+    const disponible = lotes.reduce((sum, p) => sum + Math.max(0, stock[p.ID]), 0);
+    const especial = !!line.especial;
+    const precioEsp = toNum(line.precioEspecial);
+    let restante = toNum(line.qty);
+    const allocations = [];
+    for (const lote of lotes) {
+      if (restante <= 0) break;
+      const st = stock[lote.ID];
+      if (st <= 0) continue;
+      const consumo = Math.min(st, restante);
+      restante -= consumo;
+      stock[lote.ID] = st - consumo;
+      touched[lote.ID] = true;
+      const precioVenta = especial ? precioEsp : toNum(lote.PrecioVenta);
+      allocations.push({
+        lote, consumo, precioVenta,
+        totalVenta: Math.round(precioVenta * consumo * 100) / 100,
+        ganancia: Math.round((precioVenta - toNum(lote.PrecioSAP_S)) * consumo * 100) / 100
+      });
+    }
+    const subtotal = Math.round(allocations.reduce((sum, a) => sum + a.totalVenta, 0) * 100) / 100;
+    const ganancia = Math.round(allocations.reduce((sum, a) => sum + a.ganancia, 0) * 100) / 100;
+    result.lines.push({ line, repuesto: info.Repuesto || '', modelo: info.Modelo || '', disponible, allocations, faltante: restante > 0 ? restante : 0, subtotal, ganancia });
+    result.totalVenta += subtotal;
+    result.totalGanancia += ganancia;
+  });
+  Object.keys(touched).forEach(id => { result.stockFinal[id] = stock[id]; });
+  result.totalVenta = Math.round(result.totalVenta * 100) / 100;
+  result.totalGanancia = Math.round(result.totalGanancia * 100) / 100;
+  return result;
+}
+
+function renderCart() {
+  updateCartBadge();
+  const container = document.getElementById('cartTableContainer');
+  if (cart.length === 0) {
+    container.innerHTML = '<div class="empty-state">El carrito está vacío.<br>Usa el botón 🛒 en Inventario o escribe un código arriba.</div>';
+    document.getElementById('cartTotalVenta').textContent = money(0);
+    document.getElementById('cartTotalGanancia').textContent = money(0);
+    return;
+  }
+  const plan = planCart(cart, DB.Inventario);
+  const rows = plan.lines.map((pl, i) => {
+    const l = pl.line;
+    const lotesTxt = pl.allocations.length
+      ? pl.allocations.map(a => `${esc(a.lote.Lote)} ×${a.consumo} (${money(a.precioVenta)})`).join('<br>')
+      : '<span class="cart-warn">Sin stock</span>';
+    const warn = pl.faltante > 0 ? `<div class="cart-warn">Stock insuficiente: disponible ${pl.disponible}</div>` : '';
+    const precioDefault = pl.allocations.length ? toNum(pl.allocations[0].lote.PrecioVenta) : '';
+    const precioVal = l.especial ? (l.precioEspecial === undefined ? '' : l.precioEspecial) : precioDefault;
+    return `<tr>
+      <td>${esc(l.codigo)}</td><td>${esc(pl.repuesto)}</td><td>${esc(pl.modelo)}</td>
+      <td>${lotesTxt}${warn}</td>
+      <td><input type="number" min="1" step="1" value="${toNum(l.qty)}" style="width:70px;" onchange="setCartQty(${i}, this.value)"></td>
+      <td><div style="display:flex; align-items:center; gap:6px;">
+        <input type="number" step="0.01" min="0" value="${precioVal}" ${l.especial ? '' : 'disabled'} style="width:90px;" onchange="setCartPrice(${i}, this.value)">
+        <label style="display:flex; align-items:center; gap:4px; font-size:12px; color:var(--text-muted);"><input type="checkbox" ${l.especial ? 'checked' : ''} onchange="toggleCartEspecial(${i}, this.checked)" style="width:15px; height:15px; margin:0;"> Especial</label>
+      </div></td>
+      <td>${money(pl.subtotal)}</td><td>${money(pl.ganancia)}</td>
+      <td><button class="btn small" onclick="removeCartLine(${i})">Quitar</button></td>
+    </tr>`;
+  }).join('');
+  container.innerHTML = `<table><thead><tr>
+    <th>Código</th><th>Repuesto</th><th>Modelo</th><th>Lote(s) FIFO</th><th>Cant.</th><th>Precio venta</th><th>Subtotal</th><th>Ganancia</th><th></th>
+  </tr></thead><tbody>${rows}</tbody></table>`;
+  document.getElementById('cartTotalVenta').textContent = money(plan.totalVenta);
+  document.getElementById('cartTotalGanancia').textContent = money(plan.totalGanancia);
+}
+
+function setCartQty(i, v) {
+  if (checkBusy()) { renderCart(); return; }
+  const q = Math.floor(Number(v));
+  if (!q || q < 1) { showToast('La cantidad debe ser 1 o más'); renderCart(); return; }
+  cart[i].qty = q; saveCart(); renderCart();
+}
+function setCartPrice(i, v) {
+  if (checkBusy()) { renderCart(); return; }
+  cart[i].precioEspecial = v; saveCart(); renderCart();
+}
+function toggleCartEspecial(i, checked) {
+  if (checkBusy()) { renderCart(); return; }
+  cart[i].especial = checked;
+  if (checked && (cart[i].precioEspecial === undefined || cart[i].precioEspecial === '')) {
+    const pl = planCart(cart, DB.Inventario).lines[i];
+    cart[i].precioEspecial = pl && pl.allocations[0] ? toNum(pl.allocations[0].lote.PrecioVenta) : '';
+  }
+  saveCart(); renderCart();
+}
+function removeCartLine(i) {
+  if (checkBusy()) return;
+  cart.splice(i, 1); cartAttempt = null; saveCart(); renderCart();
+}
+
+document.getElementById('btnCart').addEventListener('click', () => {
+  const f = document.getElementById('cartFecha');
+  if (!f.value) f.value = todayStr();
+  renderCart();
+  document.getElementById('modalCart').classList.add('open');
+});
+document.getElementById('btnCartClose').addEventListener('click', () => document.getElementById('modalCart').classList.remove('open'));
+document.getElementById('btnCartClear').addEventListener('click', () => {
+  if (checkBusy()) return;
+  if (cart.length === 0) return;
+  if (!confirm('¿Vaciar todo el carrito?')) return;
+  cart = []; cartAttempt = null; saveCart(); renderCart();
+});
+
+// Agregar al carrito (desde Inventario o escribiendo el código)
+function openAddCart(id) {
+  const row = DB.Inventario.find(p => p.ID === id);
+  if (row) openAddCartByCodigo(row.Codigo);
+}
+function openAddCartByCodigo(codigo) {
+  const lotes = lotesDeCodigo(codigo);
+  if (lotes.length === 0) { showToast('No se encontró ese código en el inventario'); return; }
+  const total = lotes.reduce((sum, p) => sum + Math.max(0, toNum(p.Stock)), 0);
+  if (total <= 0) { showToast('Ese repuesto no tiene stock disponible'); return; }
+  const info = lotes.slice().sort((a, b) => dateOnly(a.FechaLote).localeCompare(dateOnly(b.FechaLote))).find(p => toNum(p.Stock) > 0) || lotes[0];
+  addCartCodigo = lotes[0].Codigo;
+  const enCarrito = cart.find(l => (l.codigo || '').toLowerCase() === addCartCodigo.toLowerCase());
+  document.getElementById('acRepuesto').value = info.Repuesto || '';
+  document.getElementById('acCodigo').value = addCartCodigo;
+  document.getElementById('acModelo').value = info.Modelo || '';
+  document.getElementById('acStock').value = total + ' unidades' + (enCarrito ? ` (ya tienes ${enCarrito.qty} en el carrito)` : '');
+  document.getElementById('acCantidad').value = 1;
+  document.getElementById('modalAddCart').classList.add('open');
+  setTimeout(() => { const el = document.getElementById('acCantidad'); el.focus(); el.select(); }, 50);
+}
+function confirmAddCart() {
+  const q = Math.floor(Number(document.getElementById('acCantidad').value));
+  if (!q || q < 1) { showToast('Ingresa una cantidad válida (1 o más)'); return; }
+  const total = lotesDeCodigo(addCartCodigo).reduce((sum, p) => sum + Math.max(0, toNum(p.Stock)), 0);
+  const existente = cart.find(l => (l.codigo || '').toLowerCase() === addCartCodigo.toLowerCase());
+  const nueva = (existente ? toNum(existente.qty) : 0) + q;
+  if (nueva > total) {
+    showToast('Stock insuficiente: disponible ' + total + (existente ? ', ya tienes ' + existente.qty + ' en el carrito' : ''));
+    return;
+  }
+  if (existente) existente.qty = nueva;
+  else cart.push({ codigo: addCartCodigo, qty: q, especial: false, precioEspecial: '' });
+  cartAttempt = null;
+  saveCart();
+  document.getElementById('modalAddCart').classList.remove('open');
+  if (document.getElementById('modalCart').classList.contains('open')) renderCart();
+  showToast('Agregado al carrito');
+}
+document.getElementById('btnAddCartOk').addEventListener('click', confirmAddCart);
+document.getElementById('btnAddCartCancel').addEventListener('click', () => document.getElementById('modalAddCart').classList.remove('open'));
+document.getElementById('acCantidad').addEventListener('keydown', (e) => { if (e.key === 'Enter') confirmAddCart(); });
+function cartAddFromInput() {
+  const el = document.getElementById('cartCodigoInput');
+  const v = el.value.trim();
+  if (!v) return;
+  const row = findByCodigo(v);
+  if (!row) { showToast('No se encontró ese código en el inventario'); return; }
+  el.value = '';
+  openAddCartByCodigo(row.Codigo);
+}
+document.getElementById('btnCartAddCodigo').addEventListener('click', cartAddFromInput);
+document.getElementById('cartCodigoInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') cartAddFromInput(); });
+
+// Registrar todas las salidas: un solo paquete "todo o nada"
+async function confirmCart() {
+  if (cart.length === 0) { showToast('El carrito está vacío'); return; }
+  if (checkBusy()) return;
+  if (!db) { showToast('Sin conexión con Firebase'); return; }
+  const btn = document.getElementById('btnCartConfirm');
+  const orig = btn.textContent;
+  appBusy = true;
+  btn.disabled = true;
+  btn.textContent = 'Registrando...';
+  try {
+    const fecha = document.getElementById('cartFecha').value || todayStr();
+
+    // 1) Validar cantidades y precios especiales
+    for (let i = 0; i < cart.length; i++) {
+      const l = cart[i];
+      if (!Number.isInteger(Number(l.qty)) || Number(l.qty) < 1) { showToast('Cantidad inválida en la línea ' + (i + 1)); return; }
+      if (l.especial && !(toNum(l.precioEspecial) > 0)) { showToast('Precio especial inválido en la línea ' + (i + 1)); return; }
+    }
+
+    // 2) Si un intento idéntico anterior ya se guardó (error de respuesta pero sí registró), no duplicar
+    const signature = JSON.stringify({ f: fecha, l: cart.map(l => [l.codigo, Number(l.qty), !!l.especial, l.especial ? toNum(l.precioEspecial) : 0]) });
+    if (cartAttempt && cartAttempt.signature === signature && cartAttempt.movIds.length) {
+      const snap = await db.collection('movimientos').doc(docIdSafe(cartAttempt.movIds[0])).get();
+      if (snap.exists) {
+        await loadAll();
+        cart = []; cartAttempt = null; saveCart(); renderCart();
+        document.getElementById('modalCart').classList.remove('open');
+        showToast('Las salidas ya estaban registradas. Carrito limpiado.');
+        return;
+      }
+    }
+
+    // 3) Releer el stock real de la base para los códigos del carrito
+    const codigos = [...new Set(cart.map(l => l.codigo))];
+    const snaps = await Promise.all(codigos.map(c => db.collection('inventario').where('Codigo', '==', c).get()));
+    const fresh = [];
+    snaps.forEach(sn => sn.docs.forEach(d => fresh.push(d.data())));
+    const freshById = {};
+    fresh.forEach(r => { freshById[r.ID] = r; });
+    const lowerSet = new Set(codigos.map(c => c.toLowerCase()));
+    DB.Inventario = DB.Inventario
+      .filter(p => !lowerSet.has((p.Codigo || '').toLowerCase()) || freshById[p.ID])
+      .map(p => freshById[p.ID] || p);
+    fresh.forEach(r => { if (!DB.Inventario.some(p => p.ID === r.ID)) DB.Inventario.push(r); });
+
+    // 4) Simular FIFO en cadena y verificar stock
+    const plan = planCart(cart, DB.Inventario);
+    const faltantes = plan.lines.filter(pl => pl.faltante > 0);
+    if (faltantes.length) {
+      renderAll(); renderCart();
+      showToast('Stock insuficiente en: ' + faltantes.map(pl => pl.line.codigo).join(', ') + '. Ajusta las cantidades.');
+      return;
+    }
+
+    // 5) Armar todas las operaciones (mismos movimientos que una salida manual, uno por lote tocado)
+    const movCount = plan.lines.reduce((sum, pl) => sum + pl.allocations.length, 0);
+    const stockOps = Object.keys(plan.stockFinal).length;
+    if (movCount + stockOps > 450) { showToast('Demasiadas líneas para un solo registro. Divide la venta en dos partes.'); return; }
+    const ids = (cartAttempt && cartAttempt.signature === signature && cartAttempt.movIds.length === movCount)
+      ? cartAttempt.movIds : makeSeqIds('M', movCount);
+    cartAttempt = { signature, movIds: ids };
+    const ops = [];
+    let n = 0;
+    plan.lines.forEach(pl => {
+      pl.allocations.forEach(a => {
+        const lote = a.lote;
+        ops.push({ sheet: 'Movimientos', action: 'add', data: {
+          ID: ids[n++], Fecha: fecha, Tipo: 'Salida', Lote: lote.Lote, Codigo: lote.Codigo,
+          Modelo: lote.Modelo, Repuesto: lote.Repuesto,
+          PrecioSAP: lote.PrecioSAP_USD, TC: lote.TC, PrecioCompra: lote.PrecioSAP_S, PrecioVenta: a.precioVenta,
+          Cantidad: a.consumo, TotalCompra: '', TotalVenta: a.totalVenta, Ganancia: a.ganancia,
+          NroPedido: '', PrecioEspecial: pl.line.especial ? 'TRUE' : 'FALSE'
+        }});
+      });
+    });
+    Object.keys(plan.stockFinal).forEach(id => {
+      ops.push({ sheet: 'Inventario', action: 'update', id: id, data: { Stock: plan.stockFinal[id] } });
+    });
+
+    // 6) Guardar todo en un solo paquete (todo o nada)
+    await apiBatch(ops);
+
+    // 7) Recién ahora se limpia el carrito
+    const productos = plan.lines.length;
+    cart = []; cartAttempt = null; saveCart();
+    renderAll(); renderCart();
+    document.getElementById('modalCart').classList.remove('open');
+    showToast('Salidas registradas: ' + productos + ' producto(s)');
+  } catch (err) {
+    console.error(err);
+    showToast('No se pudo registrar. El carrito se mantiene; revisa y vuelve a intentar.');
+  } finally {
+    appBusy = false;
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+document.getElementById('btnCartConfirm').addEventListener('click', confirmCart);
+updateCartBadge();
 
 // ---------- EXPORTAR ----------
 function descargarCSV(filename, rows) {
